@@ -21,3 +21,4 @@
     kubectl -n devops16 get deployment demo-web -w
 
 При включённом selfHeal контроллер должен вернуть две реплики без нового коммита. Сравните SHA в Argo CD и Git до и после проверки.
+

@@ -1,0 +1,62 @@
+name: Проверка GitOps в изолированном кластере
+on:
+  push:
+    branches: [verify/cluster]
+permissions:
+  contents: read
+jobs:
+  cluster:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Подготовка k3d, Argo CD и мониторинга
+        run: |
+          set -euo pipefail
+          curl -fsSL --retry 3 https://github.com/k3d-io/k3d/releases/download/v5.9.0/k3d-linux-amd64 -o /tmp/k3d
+          echo "06d8f25bc3a971c4eb29e0ff08429b180402db0f4dec838c9eac427e296800a0  /tmp/k3d" | sha256sum -c
+          sudo install /tmp/k3d /usr/local/bin/k3d
+          k3d cluster create devops15 --servers 1 --agents 0 --image rancher/k3s:v1.35.9-k3s1 --api-port 127.0.0.1:6550 --k3s-arg '--disable=traefik@server:0' --k3s-arg '--disable=servicelb@server:0' --wait --timeout 240s
+          kubectl get nodes
+          kubectl create namespace argocd
+          kubectl apply -n argocd --server-side -f https://raw.githubusercontent.com/argoproj/argo-cd/v3.6.1/manifests/install.yaml
+          kubectl apply -f verification/monitoring.yml
+          kubectl create namespace devops16
+          kubectl -n devops16 apply --dry-run=server -f k8s/
+          kubectl apply -f argocd/application.yml
+          kubectl -n monitoring16 rollout status deployment/prometheus --timeout=300s
+          kubectl -n monitoring16 rollout status deployment/grafana --timeout=300s
+          kubectl -n argocd rollout status statefulset/argocd-application-controller --timeout=300s
+      - name: Первая версия
+        run: bash verification/check.sh first 1.0.0 1
+      - name: Ожидание нового коммита и проверка второй версии
+        run: bash verification/check.sh second 1.2.0-vedzizhev 2
+      - name: Самовосстановление Argo CD
+        run: |
+          set -eo pipefail
+          kubectl -n argocd get application exam-web -o jsonpath='{.status.sync.revision}' > before
+          kubectl -n devops16 scale deploy/demo-web --replicas=1
+          kubectl -n devops16 get deploy
+          for i in {1..60}; do
+            if [ "$(kubectl -n devops16 get deploy demo-web -o jsonpath='{.spec.replicas}')" = 2 ]; then break; fi
+            sleep 3
+          done
+          kubectl -n devops16 rollout status deployment/demo-web --timeout=120s
+          kubectl -n devops16 get deploy,pods
+          test "$(kubectl -n devops16 get deploy demo-web -o jsonpath='{.status.readyReplicas}')" = 2
+          kubectl -n argocd get application exam-web -o jsonpath='{.status.sync.revision}' > after
+          diff before after && cat after
+      - name: Диагностика
+        if: always()
+        run: |
+          kubectl get pods -A || true
+          kubectl -n argocd get application exam-web -o yaml || true
+          kubectl get events -A --sort-by=.lastTimestamp | tail -30 || true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: measurements
+          path: evidence/
+
